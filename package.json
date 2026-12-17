@@ -1,0 +1,17 @@
+{
+  "name": "shiba-3d",
+  "version": "1.0.0",
+  "description": "",
+  "scripts": {},
+  "keywords": [],
+  "author": "",
+  "license": "UNLICENSED",
+  "type": "commonjs",
+  "dependencies": {
+    "three": "^0.187.0"
+  },
+  "private": true,
+  "devDependencies": {
+    "puppeteer": "^26.3.0"
+  }
+}

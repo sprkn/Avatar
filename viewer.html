@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Shiba · Pose review</title>
+<style>
+*{box-sizing:border-box}
+body{--ink:#1d1d1f;--quiet:#6e6e73;--track:rgba(118,118,128,.12);--thumb:#fff;--lift:0 3px 8px rgba(0,0,0,.12),0 1px 1px rgba(0,0,0,.04);
+margin:0;overflow:hidden;background:#fff;color:var(--ink);font:500 13px/1 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;-webkit-font-smoothing:antialiased}
+body.dark{--ink:#f5f5f7;--quiet:#98989d;--track:rgba(118,118,128,.28);--thumb:#636366;--lift:0 3px 8px rgba(0,0,0,.3);background:#000}
+canvas{display:block;touch-action:none;filter:blur(clamp(.3px,.082vmin,1.2px))}
+nav{position:fixed;bottom:0;left:0;right:0;padding:12px 12px 20px;display:flex;flex-direction:column;gap:12px;align-items:center}
+.row{display:flex;flex-wrap:wrap;justify-content:center;align-items:center;gap:12px 20px}
+section{display:flex;background:var(--track);padding:2px;border-radius:10px}
+button{cursor:pointer;border:0;color:inherit;background:none;font:inherit;height:32px;padding:0 14px;border-radius:8px;white-space:nowrap;transition:background .2s,opacity .2s}
+section button:hover:not([aria-pressed=true]){opacity:.55}
+section button[aria-pressed=true]{background:var(--thumb);box-shadow:var(--lift)}
+button:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+#info{position:fixed;top:16px;left:0;right:0;text-align:center;pointer-events:none;color:var(--quiet);font-weight:400;font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+@media(max-width:520px){button{padding:0 9px;font-size:12px}.row{gap:10px 12px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+<script type="importmap">
+{"imports":{"three":"./node_modules/three/build/three.module.js","three/addons/":"./node_modules/three/examples/jsm/"}}
+</script>
+<nav>
+<div class="row"><section role="group" aria-label="Emotion"><button data-pose="listen">Listen</button><button data-pose="wait">Wait</button><button data-pose="think">Think</button><button data-pose="speak">Speak</button><button data-pose="almost">Almost</button><button data-pose="cheer">Cheer</button><button data-pose="talk">Grumpy</button></section></div>
+<div class="row"><section role="group" aria-label="Render resolution"><button data-res="auto" title="Window size">Auto</button><button data-res="1280x720" title="1280 × 720">720</button><button data-res="1920x1080" title="1920 × 1080">1080</button><button data-res="2560x1440" title="2560 × 1440">2K</button><button data-res="3840x2160" title="3840 × 2160">4K</button></section>
+<section role="group" aria-label="Background" id="backdrop"><button data-bg="white">White</button><button data-bg="black">Black</button></section></div>
+</nav>
+<span id="info"></span>
+<script type="module">
+import {light,partID,illuminate,stops} from './lighting.mjs'
+import {createGlow} from './glow-gpu.mjs'
+import * as THREE from 'three'
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js'
+import {GLTFLoader} from 'three/addons/loaders/GLTFLoader.js'
+
+const q=new URLSearchParams(location.search),ui=q.get('ui')!=='0'
+if(!ui)document.querySelector('nav').style.display=document.querySelector('#info').style.display='none'
+const scene=new THREE.Scene(),camera=new THREE.OrthographicCamera(-1,1,1,-1,.01,50)
+const renderer=new THREE.WebGLRenderer({antialias:false,depth:false,stencil:false,preserveDrawingBuffer:!ui})
+renderer.setClearColor(0,0)
+document.body.prepend(renderer.domElement)
+const controls=new OrbitControls(camera,renderer.domElement)
+controls.enablePan=false
+controls.minZoom=.65;controls.maxZoom=5
+controls.target.set(0,.5,0)
+// Two normalized byte attachments work on WebGL2 without float extensions.
+// Read them together so the CPU rasterizer and the viewer run one shared
+// screen-space distance and colour pass, including on software WebGL.
+const target=new THREE.WebGLRenderTarget(1,1,{count:2,type:THREE.UnsignedByteType,
+  minFilter:THREE.NearestFilter,magFilter:THREE.NearestFilter})
+const screen=new THREE.Scene(),ortho=new THREE.OrthographicCamera(-1,1,1,-1,0,2)
+const output=new THREE.ShaderMaterial({
+  uniforms:{imageMap:{value:null}},depthTest:false,depthWrite:false,
+  vertexShader:`varying vec2 v;void main(){v=uv;gl_Position=vec4(position.xy,0.,1.);}`,
+  fragmentShader:`varying vec2 v;uniform sampler2D imageMap;
+    void main(){gl_FragColor=texture2D(imageMap,v);}`
+})
+const quad=new THREE.Mesh(new THREE.PlaneGeometry(2,2),output)
+quad.frustumCulled=false
+screen.add(quad)
+let pixels,mask,texture,clips={}
+const gpuGlow=q.get('cpu')==='1'?null:createGlow(renderer,stops)
+const models=await Promise.all((ui&&q.get('pose')!=='crossed'?['talk']:['talk','crossed']).map(async pose=>{
+  const {scene:asset,animations}=await new GLTFLoader().loadAsync('./out/shiba-'+pose+'.glb')
+  for(const a of animations)clips[a.name.toLowerCase()]=a
+  scene.add(asset)
+  return asset
+}))
+for(const asset of models)asset.traverse(o=>{
+  if(!o.isMesh)return
+  o.frustumCulled=false
+  o.material=new THREE.ShaderMaterial({
+    vertexColors:true,
+    defines:o.geometry.attributes._rim?{HAS_RIM:1}:{},
+    uniforms:{part:{value:partID(o.name)}},
+    vertexShader:`
+      #include <common>
+      #ifdef HAS_RIM
+        attribute float _rim;
+      #endif
+      #include <morphtarget_pars_vertex>
+      #include <skinning_pars_vertex>
+      varying vec3 N,C,P;
+      varying float viewDepth,region;
+      void main(){
+        #include <beginnormal_vertex>
+        #include <skinbase_vertex>
+        #include <skinnormal_vertex>
+        #include <begin_vertex>
+        #include <morphtarget_vertex>
+        #include <skinning_vertex>
+        #ifdef HAS_RIM
+          region=_rim;
+        #else
+          region=0.;
+        #endif
+        N=normalMatrix*objectNormal; C=color.rgb; P=position;
+        vec4 mv=modelViewMatrix*vec4(transformed,1.);
+        viewDepth=-mv.z;
+        gl_Position=projectionMatrix*mv;
+      }`,
+    fragmentShader:`
+      uniform float part;
+      varying vec3 N,C,P;
+      varying float viewDepth,region;
+      layout(location=1) out highp vec4 maskData;
+      void main(){
+        vec3 n=normalize(N);
+        float wrap=.5+.5*dot(n,normalize(vec3(${light})));
+        float id=part==2. && P.z<-.135 && region>.5?3.:part;
+        if(id==1. && region>.5)id=6.;
+        if(id==2. && P.y>.2 && region>0.)id=7.;
+        float depthCode=floor(viewDepth*2048.+.5);
+        maskData=vec4(id+8.*floor(31.*clamp(n.z,0.,1.)+.5),255.*(id==3.?clamp(2.*region-1.,0.,1.):id==7.?region:P.y),floor(depthCode/256.),mod(depthCode,256.))/255.;
+        gl_FragColor=vec4(1.055*pow(C,vec3(1./2.4))-.055,wrap);
+      }`
+  })
+})
+// Player. A state can be interrupted at any moment, even in the middle of
+// another transition: whatever is on screen keeps its share and fades, the new
+// state fades in, and the shares always add up to one. Each clip has a
+// few voices, so returning to a state that is still fading never makes it jump.
+const mixer=new THREE.AnimationMixer(models[0])
+const voices=Object.fromEntries(Object.entries(clips).map(([k,c])=>[k,[c,c.clone(),c.clone(),c.clone()].map(x=>mixer.clipAction(x))]))
+const follow={almost:'listen'},gentle={think:.55,wait:.6,listen:.5,almost:.32,cheer:.28,speak:.4,talk:.4}
+let talking=null,state=null,clock=0,pace=15,detail=1,retry=0,patience=5000
+let fade={t:1,length:1,from:[]},script=null
+const weigh=()=>{
+  const u=Math.min(1,fade.t/fade.length),e=u*u*u*(u*(6*u-15)+10)
+  for(const[action,share]of fade.from){
+    action.setEffectiveWeight(share*(1-e))
+    if(u===1)action.stop()
+  }
+  talking.setEffectiveWeight(fade.from.length?e:1)
+  if(u===1)fade.from=[]
+}
+function seek(t){if(talking){fade.t=fade.length;weigh()}mixer.setTime(t)}
+function step(dt){
+  if(!talking)return
+  fade.t+=dt;weigh()
+  mixer.update(dt)
+  if(script){
+    script.left-=dt
+    if(script.left<=0){const[name,length]=script.list[script.at++%script.list.length];script.left=length;perform(name)}
+  }else if(follow[state]&&talking.time>talking.getClip().duration-.55)perform(follow[state])
+}
+function tick(now){
+  if(!talking)return
+  if(clock){
+    const lag=now-clock
+    step(Math.min(.1,lag/1000))
+    // Motion is drawn above screen resolution, for clean edges. Only lasting
+    // slowness on a visible page gives that up, and it is tried again later.
+    // Gaps from a hidden tab or a busy moment say nothing about the GPU.
+    if(lag<100&&!document.hidden){
+      pace+=.03*(lag-pace)
+      if(pace>22&&detail>.5){detail=Math.max(.5,detail-.25);pace=15;retry=now+patience;patience*=2}
+      else if(detail<1&&now>retry&&pace<19){detail=Math.min(1,detail+.25);pace=15}
+    }
+  }
+  if(!clock||now-clock>250){since=now;frames=0}
+  else if(++frames&&now-since>500){report(Math.round(1000*frames/(now-since)));since=now;frames=0}
+  clock=now
+  draw()
+  requestAnimationFrame(tick)
+}
+function perform(name){
+  if(!voices[name]){if(talking){mixer.stopAllAction();talking=state=null;fade.from=[]}return}
+  if(name===state)return
+  const running=talking,fresh=!talking
+  const next=voices[name].find(v=>!v.isRunning())||voices[name].filter(v=>v!==talking).sort((x,y)=>x.getEffectiveWeight()-y.getEffectiveWeight())[0]
+  const from=fade.from.filter(([x])=>x!==next).map(([x])=>[x,x.getEffectiveWeight()])
+  if(talking&&talking!==next)from.push([talking,talking.getEffectiveWeight()])
+  const total=from.reduce((v,[,w])=>v+w,0)||1
+  fade={t:0,length:gentle[name]||.45,from:fresh?[]:from.map(([x,w])=>[x,w/total])}
+  talking=next;state=name
+  next.reset().play();weigh()
+  mark()
+  if(ui&&!running){clock=0;requestAnimationFrame(tick)}
+}
+// A short exchange that walks through the voice-practice states.
+const lesson=[['speak',5.6],['listen',3.9],['wait',5.6],['listen',3.0],['think',3.3],['almost',4.4],['listen',2.9],['think',1.7],['cheer',4.35],['speak',3.2],['listen',2.6]]
+function mark(){
+  const on=script?'lesson':state
+  for(const b of document.querySelectorAll('button[data-pose]'))b.setAttribute('aria-pressed',b.dataset.pose===on||(script&&b.dataset.pose===state))
+}
+// Render resolution: the window's own pixels, or a fixed frame.
+const info=document.querySelector('#info')
+let frame=null,frames=0,since=0
+function choose(value){
+  frame=/^\d+x\d+$/.test(value)?value.split('x').map(Number):null
+  for(const b of document.querySelectorAll('button[data-res]'))b.setAttribute('aria-pressed',b.dataset.res===(frame?value:'auto'))
+  detail=1;retry=0;patience=5000;pace=15;clock=0;frames=0
+  resize()
+}
+function report(fps){info.textContent=fps?fps+' fps':''}
+const angles={front:0,threequarter:34,'3-4':34,side:90,back:180}
+let moving=false,queued=0
+let dark=!!gpuGlow&&(q.has('bg')?q.get('bg')==='black':false)
+if(!gpuGlow)document.querySelector('#backdrop').style.display='none'
+function backdrop(){
+  document.body.classList.toggle('dark',dark)
+  for(const b of document.querySelectorAll('button[data-bg]'))b.setAttribute('aria-pressed',(b.dataset.bg==='black')===dark)
+}
+backdrop()
+// Never below one sample per screen pixel; up to 1.5 where the budget allows.
+function live({width,height}){
+  const best=Math.min(1.5,Math.max(1,Math.sqrt(4.4e6/(width*height))))
+  return 1+(best-1)*(2*detail-1)
+}
+function draw(){
+  if(queued){cancelAnimationFrame(queued);queued=0}
+  const canvas=renderer.domElement
+  if(!canvas.width||!canvas.height)return
+  const factor=gpuGlow?(moving||talking&&ui?live(canvas):Math.min(2,Math.max(1,frame?Math.sqrt(16e6/(canvas.width*canvas.height)):2800/Math.max(canvas.width,canvas.height)))):Math.min(moving?1:2,(moving?650:2400)/Math.max(canvas.width,canvas.height))
+  const w=Math.max(1,Math.round(canvas.width*factor)),h=Math.max(1,Math.round(canvas.height*factor))
+  if(gpuGlow){if(target.width!==w||target.height!==h)target.setSize(w,h)}
+  else if(!texture||target.width!==w||target.height!==h){
+    target.setSize(w,h)
+    pixels=new Uint8Array(w*h*4);mask=new Uint8Array(w*h*4)
+    texture?.dispose()
+    texture=new THREE.DataTexture(pixels,w,h)
+    texture.magFilter=texture.minFilter=THREE.LinearFilter
+    output.uniforms.imageMap.value=texture
+  }
+  renderer.setRenderTarget(target)
+  renderer.render(scene,camera)
+  const foot=new THREE.Vector3(0,-.002,0).project(camera)
+  const view=camera.matrixWorldInverse.elements
+  const shape=[w,h,h*camera.zoom/(camera.top-camera.bottom),w*(1+foot.x)/2,h*(1+foot.y)/2,models[0].visible&&!talking?Math.abs(view[2]):0,view[10]]
+  if(gpuGlow)output.uniforms.imageMap.value=gpuGlow(target,...shape,dark)
+  else{
+    renderer.readRenderTargetPixels(target,0,0,w,h,pixels,undefined,0)
+    renderer.readRenderTargetPixels(target,0,0,w,h,mask,undefined,1)
+    illuminate(pixels,mask,...shape)
+    texture.needsUpdate=true
+  }
+  renderer.setRenderTarget(null)
+  renderer.render(screen,ortho)
+}
+function refresh(){if(!queued)queued=requestAnimationFrame(draw)}
+function resize(){
+  const room=aspect=>Math.max(ui?1.25:1.105,1.1/aspect)/2
+  // The controls sit below the picture, never over the paws.
+  const space=ui?Math.max(200,innerHeight-document.querySelector('nav').offsetHeight):innerHeight
+  const fit=room(innerWidth/space)
+  // A fixed frame is drawn whole at its own size, then scaled so the dog is
+  // as large on screen as in Auto. Only empty side margins may be cut off.
+  const[width,height]=frame||[innerWidth,space],aspect=width/height
+  const h=frame?room(aspect):fit,tall=space*h/fit,wide=tall*aspect
+  camera.left=-aspect*h;camera.right=aspect*h;camera.top=h;camera.bottom=-h
+  camera.updateProjectionMatrix()
+  renderer.setPixelRatio(frame?1:Math.min(devicePixelRatio,2))
+  renderer.setSize(width,height,false)
+  const canvas=renderer.domElement
+  Object.assign(canvas.style,{width:wide+'px',height:tall+'px',
+    marginLeft:(innerWidth-wide)/2+'px',marginTop:(space-tall)/2+'px',
+    // Half a rendered pixel of smoothing instead of the softness of the sheet.
+    filter:frame?`blur(${.5*tall/height}px)`:''})
+  if(!talking)report()
+  refresh()
+}
+function show(pose,view,visible,angle=angles[view],tilt=0){
+  if(pose==='lesson'){if(!script){const[name,length]=lesson[0];script={list:lesson,at:1,left:length};perform(name)}}
+  else{script=null;perform(pose)}
+  models.forEach((model,i)=>{
+    model.visible=i===Number(pose==='crossed')
+    model.getObjectByName('Scarf').visible=visible
+  })
+  const a=THREE.MathUtils.degToRad(angle)
+  const e=THREE.MathUtils.degToRad(tilt)
+  camera.position.set(-3*Math.sin(a)*Math.cos(e),.5+3*Math.sin(e),3*Math.cos(a)*Math.cos(e))
+  // Leave headroom for the jumps.
+  camera.zoom=pose==='cheer'||pose==='lesson'?.86:1;camera.updateProjectionMatrix()
+  controls.update()
+  for(const b of document.querySelectorAll('button[data-pose]'))b.setAttribute('aria-pressed',b.dataset.pose===pose)
+  if(talking)mark()
+  if(!talking)report()
+  draw()
+}
+let pose=q.get('pose')||(ui?'listen':'tpose'),view=q.get('view')||'front',visible=!['0','off','false'].includes(q.get('scarf'))
+document.querySelector('nav').onclick=e=>{
+  const b=e.target.closest('button')
+  if(!b)return
+  if(b.dataset.res){choose(b.dataset.res);return}
+  if(b.dataset.bg){dark=b.dataset.bg==='black';backdrop();draw();return}
+  if(b.dataset.pose)pose=b.dataset.pose
+  const pos=camera.position.clone(),zoom=camera.zoom
+  show(pose,view,visible)
+  camera.position.copy(pos);camera.zoom=pose==='cheer'?Math.min(zoom,.86):zoom===.86?1:zoom;camera.updateProjectionMatrix();controls.update();draw()
+}
+// Double click turns the dog back to the front.
+renderer.domElement.ondblclick=()=>ui&&show(pose,'front',visible)
+controls.addEventListener('start',()=>{moving=true})
+controls.addEventListener('end',()=>{moving=false;refresh()})
+controls.addEventListener('change',refresh)
+window.addEventListener('resize',resize)
+choose(q.get('res')||'auto')
+show(pose,view,visible,q.has('angle')?Number(q.get('angle')):angles[view]??0,Number(q.get('tilt')||0))
+window.showShiba=show
+window.shiba={choose,models,draw,camera,renderer,seek,step,perform,get state(){return state}}
+</script>
+</html>

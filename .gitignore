@@ -1,0 +1,10 @@
+node_modules/
+renders/
+prompts/
+.DS_Store
+.claude/
+out/*
+!out/shiba-viewer.html
+!out/*.glb
+!out/tpose-front-v3.png
+!out/tpose-sheet-v3.png
